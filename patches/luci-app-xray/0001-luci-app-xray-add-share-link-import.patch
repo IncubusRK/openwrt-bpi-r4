@@ -1,0 +1,1423 @@
+diff --git a/core/Makefile b/core/Makefile
+index c342c6e..8489f26 100644
+--- a/core/Makefile
++++ b/core/Makefile
+@@ -94,6 +94,7 @@ endif
+ 	$(INSTALL_DATA) ./root/www/luci-static/resources/view/xray/core.js $(1)/www/luci-static/resources/view/xray/core.js
+ 	$(INSTALL_DATA) ./root/www/luci-static/resources/view/xray/preview.js $(1)/www/luci-static/resources/view/xray/preview.js
+ 	$(INSTALL_DATA) ./root/www/luci-static/resources/view/xray/protocol.js $(1)/www/luci-static/resources/view/xray/protocol.js
++	$(INSTALL_DATA) ./root/www/luci-static/resources/view/xray/sharelink.js $(1)/www/luci-static/resources/view/xray/sharelink.js
+ 	$(INSTALL_DATA) ./root/www/luci-static/resources/view/xray/shared.js $(1)/www/luci-static/resources/view/xray/shared.js
+ 	$(INSTALL_DATA) ./root/www/luci-static/resources/view/xray/transport.js $(1)/www/luci-static/resources/view/xray/transport.js
+ 	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
+diff --git a/core/root/usr/share/xray/common/stream.mjs b/core/root/usr/share/xray/common/stream.mjs
+index 4a99efd..d5273e2 100644
+--- a/core/root/usr/share/xray/common/stream.mjs
++++ b/core/root/usr/share/xray/common/stream.mjs
+@@ -157,11 +157,11 @@ function stream_hysteria(server) {
+             version: 2,
+             auth: server["password"],
+         };
+-        let hysteria_up = server["hysteria_up_mbps"] || "";
++        let hysteria_up = server["hysteria_up"] != null ? server["hysteria_up"] : (server["hysteria_up_mbps"] || "");
+         if (hysteria_up !== "") {
+             result["up"] = `${hysteria_up}mbps`;
+         }
+-        let hysteria_down = server["hysteria_down_mbps"] || "";
++        let hysteria_down = server["hysteria_down"] != null ? server["hysteria_down"] : (server["hysteria_down_mbps"] || "");
+         if (hysteria_down !== "") {
+             result["down"] = `${hysteria_down}mbps`;
+         }
+diff --git a/core/root/usr/share/xray/protocol/vmess.mjs b/core/root/usr/share/xray/protocol/vmess.mjs
+index 6603d2f..f7efba4 100644
+--- a/core/root/usr/share/xray/protocol/vmess.mjs
++++ b/core/root/usr/share/xray/protocol/vmess.mjs
+@@ -19,7 +19,7 @@ export function vmess_outbound(server, tag) {
+                             {
+                                 email: server["username"],
+                                 id: server["password"],
+-                                alterId: int(server["alter_id"]),
++                                alterId: int(server["vmess_alter_id"] != null ? server["vmess_alter_id"] : server["alter_id"]),
+                                 security: server["vmess_security"]
+                             }
+                         ]
+diff --git a/core/root/www/luci-static/resources/view/xray/core.js b/core/root/www/luci-static/resources/view/xray/core.js
+index 213eeaa..7f20bb1 100644
+--- a/core/root/www/luci-static/resources/view/xray/core.js
++++ b/core/root/www/luci-static/resources/view/xray/core.js
+@@ -6,6 +6,7 @@
+ 'require uci';
+ 'require view';
+ 'require view.xray.protocol as protocol';
++'require view.xray.sharelink as sharelink';
+ 'require view.xray.shared as shared';
+ 'require view.xray.transport as transport';
+ 
+@@ -183,6 +184,21 @@ return view.extend({
+         ss.anonymous = true;
+         ss.addremove = true;
+ 
++        const orig_render_section_add = ss.renderSectionAdd;
++        ss.renderSectionAdd = function(extra_class) {
++            const createEl = orig_render_section_add.call(this, extra_class);
++            createEl.appendChild(E('button', {
++                'type': 'button',
++                'class': 'cbi-button cbi-button-action',
++                'title': sharelink.tr('Import from link', 'Импорт из ссылки'),
++                'disabled': ss.map.readonly || null,
++                'click': function() {
++                    return sharelink.openImportDialog(ss);
++                }
++            }, [ sharelink.tr('Import from link', 'Импорт из ссылки') ]));
++            return createEl;
++        };
++
+         ss.tab('general', _('General Settings'));
+         ss.nodescriptions = true;
+ 
+diff --git a/core/root/www/luci-static/resources/view/xray/protocol.js b/core/root/www/luci-static/resources/view/xray/protocol.js
+index ad68a23..f20a1d9 100644
+--- a/core/root/www/luci-static/resources/view/xray/protocol.js
++++ b/core/root/www/luci-static/resources/view/xray/protocol.js
+@@ -156,7 +156,7 @@ function add_flow_and_stream_security_conf(s, tab_name, depends_field_name, prot
+             o.depends(`${protocol_name}_tls`, "reality");
+             o.modalonly = true;
+ 
+-            o = s.taboption(tab_name, form.Value, `${protocol_name}_spider_x`, _(`[${protocol_name}][reality] SpiderX`));
++            o = s.taboption(tab_name, form.Value, `${protocol_name}_reality_spider_x`, _(`[${protocol_name}][reality] SpiderX`));
+             o.depends(`${protocol_name}_tls`, "reality");
+             o.modalonly = true;
+         }
+diff --git a/core/root/www/luci-static/resources/view/xray/sharelink.js b/core/root/www/luci-static/resources/view/xray/sharelink.js
+new file mode 100644
+index 0000000..b9b250b
+--- /dev/null
++++ b/core/root/www/luci-static/resources/view/xray/sharelink.js
+@@ -0,0 +1,1327 @@
++'use strict';
++'require baseclass';
++'require ui';
++
++const FINGERPRINTS = [
++    'chrome', 'firefox', 'safari', 'ios', 'android', 'edge', '360', 'qq', 'random', 'randomized'
++];
++
++const SS_CIPHERS = [
++    'none', 'aes-256-gcm', 'aes-128-gcm', 'chacha20-poly1305',
++    '2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305'
++];
++
++const SS_CIPHER_ALIASES = {
++    'chacha20-ietf-poly1305': 'chacha20-poly1305'
++};
++
++const VMESS_SECURITY = {
++    'auto': 'auto',
++    'aes-128-gcm': 'aes-128-gcm',
++    'chacha20-poly1305': 'chacha20-poly1305',
++    'chacha20-ietf-poly1305': 'chacha20-poly1305',
++    'none': 'none',
++    'zero': 'none'
++};
++
++function ui_lang() {
++    let l = null;
++    if (typeof document !== 'undefined' && document.documentElement)
++        l = document.documentElement.getAttribute('lang');
++    if (!l && typeof navigator !== 'undefined')
++        l = navigator.language;
++    return String(l || 'en').toLowerCase();
++}
++
++function tr(en, ru) {
++    return ui_lang().indexOf('ru') === 0 ? ru : en;
++}
++
++function fmt(template) {
++    let i = 1;
++    const args = arguments;
++    return String(template).replace(/%s/g, function() {
++        return i < args.length ? String(args[i++]) : '';
++    });
++}
++
++function warn(list, en, ru) {
++    list.push(tr(en, ru));
++}
++
++function warnf(list, en, ru) {
++    const args = Array.prototype.slice.call(arguments, 3);
++    let idx = 0;
++    const subst = function(template) {
++        return String(template).replace(/%s/g, function() {
++            return idx < args.length ? String(args[idx++]) : '';
++        });
++    };
++    list.push(subst(tr(en, ru)));
++}
++
++function decodeComponent(s) {
++    try {
++        return decodeURIComponent(s);
++    } catch (e) {
++        return s;
++    }
++}
++
++function b64Decode(s) {
++    let str = String(s == null ? '' : s).trim();
++    if (!str)
++        return '';
++
++    /* tolerate percent-encoded padding or line breaks */
++    str = decodeComponent(str).replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
++    while (str.length % 4)
++        str += '=';
++
++    let binary;
++    if (typeof atob === 'function') {
++        binary = atob(str);
++    } else if (typeof Buffer !== 'undefined') {
++        binary = Buffer.from(str, 'base64').toString('binary');
++    } else {
++        throw new Error(tr('Base64 decoder is not available', 'Декодер Base64 недоступен'));
++    }
++
++    if (typeof TextDecoder !== 'undefined') {
++        const bytes = new Uint8Array(binary.length);
++        for (let i = 0; i < binary.length; i++)
++            bytes[i] = binary.charCodeAt(i);
++        return new TextDecoder('utf-8').decode(bytes);
++    }
++
++    try {
++        return decodeURIComponent(escape(binary));
++    } catch (e) {
++        return binary;
++    }
++}
++
++function tryB64Decode(s) {
++    try {
++        return b64Decode(s);
++    } catch (e) {
++        return null;
++    }
++}
++
++function normHost(host) {
++    let h = String(host == null ? '' : host).trim();
++    if (h.charAt(0) === '[' && h.charAt(h.length - 1) === ']')
++        h = h.slice(1, -1);
++    return h;
++}
++
++function parsePort(value) {
++    const s = String(value == null ? '' : value).trim();
++    if (!/^\d+$/.test(s))
++        throw new Error(fmt(tr('Invalid port: "%s"', 'Некорректный порт: "%s"'), s));
++    const n = Number(s);
++    if (n < 1 || n > 65535)
++        throw new Error(fmt(tr('Port out of range: "%s"', 'Порт вне диапазона: "%s"'), s));
++    return String(n);
++}
++
++function parseHostPort(hostport) {
++    let s = String(hostport == null ? '' : hostport).trim();
++    if (s.charAt(0) === '[') {
++        const end = s.indexOf(']');
++        if (end < 0)
++            throw new Error(tr('Invalid IPv6 address in link', 'Некорректный IPv6-адрес в ссылке'));
++        const host = s.slice(1, end);
++        const rest = s.slice(end + 1);
++        if (rest.charAt(0) !== ':')
++            throw new Error(tr('Missing server port in link', 'В ссылке не указан порт сервера'));
++        return { host: host, port: parsePort(rest.slice(1)) };
++    }
++
++    const idx = s.lastIndexOf(':');
++    if (idx < 0)
++        throw new Error(tr('Missing server port in link', 'В ссылке не указан порт сервера'));
++    return { host: s.slice(0, idx), port: parsePort(s.slice(idx + 1)) };
++}
++
++function parseQuery(query) {
++    const out = {};
++    if (!query)
++        return out;
++
++    String(query).split('&').forEach(function(part) {
++        if (!part)
++            return;
++        const eq = part.indexOf('=');
++        const key = decodeComponent((eq >= 0 ? part.slice(0, eq) : part).replace(/\+/g, ' ')).toLowerCase();
++        const val = decodeComponent((eq >= 0 ? part.slice(eq + 1) : '').replace(/\+/g, ' '));
++        if (key && !(key in out))
++            out[key] = val;
++    });
++
++    return out;
++}
++
++function hasOwn(obj, key) {
++    return Object.prototype.hasOwnProperty.call(obj, key);
++}
++
++function pick(obj, names) {
++    if (!obj)
++        return undefined;
++
++    const lowered = {};
++    Object.keys(obj).forEach(function(k) {
++        lowered[k.toLowerCase()] = obj[k];
++    });
++
++    for (let i = 0; i < names.length; i++) {
++        const v = lowered[String(names[i]).toLowerCase()];
++        if (v !== undefined && v !== null && v !== '')
++            return v;
++    }
++    return undefined;
++}
++
++function splitList(value, sep) {
++    if (value == null)
++        return [];
++    return String(value).split(sep || ',').map(function(v) {
++        return v.trim();
++    }).filter(function(v) {
++        return v !== '';
++    });
++}
++
++function isTruthy(value) {
++    if (value === true || value === 1)
++        return true;
++    const s = String(value == null ? '' : value).trim().toLowerCase();
++    return s === '1' || s === 'true' || s === 'yes' || s === 'on';
++}
++
++function decodeFragment(hash) {
++    if (!hash)
++        return '';
++    return decodeComponent(String(hash).replace(/^#/, ''));
++}
++
++function transportParamsFromQuery(q) {
++    return {
++        host: pick(q, ['host']),
++        path: pick(q, ['path']),
++        serviceName: pick(q, ['servicename', 'service_name', 'service-name']),
++        mode: pick(q, ['mode']),
++        headerType: pick(q, ['headertype', 'header_type', 'header-type']),
++        seed: pick(q, ['seed']),
++        authority: pick(q, ['authority']),
++        quicSecurity: pick(q, ['quicsecurity', 'quic_security', 'quic-security']),
++        key: pick(q, ['key']),
++        extra: pick(q, ['extra']),
++        xmux: pick(q, ['xmux'])
++    };
++}
++
++function applyTls(fields, protocol, security, params, warnings, opts) {
++    opts = opts || {};
++
++    const allowReality = opts.allowReality === true;
++    let sec = String(security == null ? (opts.defaultSecurity || 'none') : security).trim().toLowerCase();
++
++    if (sec === 'xtls')
++        sec = 'tls';
++
++    if (sec !== 'tls' && sec !== 'reality' && sec !== 'none') {
++        warnf(warnings, 'Unknown security "%s", using none', 'Неизвестный security "%s", используется none', sec);
++        sec = 'none';
++    }
++
++    if (sec === 'reality' && !allowReality) {
++        warn(warnings, 'REALITY is not supported for this protocol by luci-app-xray, imported as TLS', 'REALITY не поддерживается для этого протокола в luci-app-xray, импортировано как TLS');
++        sec = 'tls';
++    }
++
++    fields[protocol + '_tls'] = sec;
++
++    if (sec === 'none')
++        return;
++
++    const sni = opts.sni || pick(params, ['sni', 'servername', 'server_name', 'server-name', 'peer']);
++    const fpRaw = pick(params, ['fp', 'fingerprint']);
++    const alpnRaw = pick(params, ['alpn']);
++    const insecure = isTruthy(pick(params, ['allowinsecure', 'allow_insecure', 'allow-insecure', 'insecure', 'skip-cert-verify', 'skipcertverify']));
++
++    if (sec === 'tls') {
++        if (sni)
++            fields[protocol + '_tls_host'] = String(sni);
++
++        if (fpRaw !== undefined) {
++            const fp = String(fpRaw).toLowerCase();
++            if (FINGERPRINTS.indexOf(fp) >= 0)
++                fields[protocol + '_tls_fingerprint'] = fp;
++            else
++                warnf(warnings, 'Unknown TLS fingerprint "%s" ignored', 'Неизвестный отпечаток TLS "%s" проигнорирован', fp);
++        }
++
++        if (alpnRaw !== undefined) {
++            const alpn = splitList(alpnRaw);
++            if (alpn.length)
++                fields[protocol + '_tls_alpn'] = alpn;
++        }
++
++        fields[protocol + '_tls_insecure'] = insecure ? '1' : '0';
++        return;
++    }
++
++    /* REALITY (currently only VLESS) */
++    if (sni)
++        fields[protocol + '_reality_server_name'] = String(sni);
++    else if (opts.host) {
++        fields[protocol + '_reality_server_name'] = String(opts.host);
++        warn(warnings, 'REALITY link has no SNI, using server address as Server Name', 'В ссылке REALITY нет SNI, в качестве Server Name указан адрес сервера');
++    }
++
++    let fp = fpRaw !== undefined ? String(fpRaw).toLowerCase() : 'chrome';
++    if (FINGERPRINTS.indexOf(fp) < 0) {
++        warnf(warnings, 'Unknown REALITY fingerprint "%s", using chrome', 'Неизвестный отпечаток REALITY "%s", используется chrome', fp);
++        fp = 'chrome';
++    }
++    fields[protocol + '_reality_fingerprint'] = fp;
++
++    const pbk = pick(params, ['pbk', 'publickey', 'public_key', 'public-key']);
++    if (!pbk)
++        throw new Error(tr('REALITY link is missing public key (pbk)', 'В ссылке REALITY отсутствует публичный ключ (pbk)'));
++    fields[protocol + '_reality_public_key'] = String(pbk);
++
++    const sid = pick(params, ['sid', 'shortid', 'short_id', 'short-id']);
++    if (sid !== undefined)
++        fields[protocol + '_reality_short_id'] = String(sid);
++
++    const spx = pick(params, ['spx', 'spiderx', 'spider_x', 'spider-x']);
++    if (spx !== undefined)
++        fields[protocol + '_reality_spider_x'] = String(spx);
++
++    if (alpnRaw !== undefined)
++        warn(warnings, 'ALPN is ignored for REALITY', 'ALPN игнорируется для REALITY');
++    if (insecure)
++        warn(warnings, 'allowInsecure is ignored for REALITY', 'allowInsecure игнорируется для REALITY');
++}
++
++function mapTransport(fields, network, tp, warnings) {
++    tp = tp || {};
++
++    let type = String(network == null ? '' : network).trim().toLowerCase();
++    if (type === '' || type === 'raw')
++        type = 'tcp';
++    if (type === 'websocket')
++        type = 'ws';
++    if (type === 'gun')
++        type = 'grpc';
++    if (type === 'xhttp')
++        type = 'splithttp';
++    if (type === 'kcp')
++        type = 'mkcp';
++    if (type === 'http')
++        type = 'h2';
++
++    const allowed = ['tcp', 'ws', 'grpc', 'h2', 'httpupgrade', 'splithttp', 'mkcp', 'quic'];
++    if (allowed.indexOf(type) < 0)
++        throw new Error(fmt(tr('Unsupported transport: "%s"', 'Неподдерживаемый транспорт: "%s"'), network));
++
++    fields.transport = type;
++
++    const hostRaw = tp.host != null ? String(tp.host) : '';
++    const pathRaw = tp.path != null ? String(tp.path) : '';
++    const hosts = splitList(hostRaw, ',');
++    const headerType = String(tp.headerType || '').trim().toLowerCase();
++
++    if (type === 'tcp') {
++        fields.tcp_guise = 'none';
++        if (headerType === 'http') {
++            fields.tcp_guise = 'http';
++            if (hosts.length)
++                fields.http_host = hosts;
++            if (pathRaw)
++                fields.http_path = [pathRaw];
++        } else if (headerType && headerType !== 'none') {
++            warnf(warnings, 'Unsupported TCP header type "%s" ignored', 'Неподдерживаемый тип заголовка TCP "%s" проигнорирован', headerType);
++        }
++        return;
++    }
++
++    if (type === 'ws') {
++        if (hosts.length > 1)
++            warn(warnings, 'Multiple Host values are not supported for WebSocket, using the first one', 'Несколько значений Host для WebSocket не поддерживаются, используется первое');
++        if (hosts.length)
++            fields.ws_host = hosts[0];
++        if (pathRaw)
++            fields.ws_path = pathRaw;
++        return;
++    }
++
++    if (type === 'grpc') {
++        const service = tp.serviceName || pathRaw;
++        if (service)
++            fields.grpc_service_name = String(service);
++        const mode = String(tp.mode || '').trim().toLowerCase();
++        if (mode === 'multi')
++            fields.grpc_multi_mode = '1';
++        if (tp.authority)
++            warn(warnings, 'gRPC authority is not supported by the form and was ignored', 'gRPC authority не поддерживается формой и был проигнорирован');
++        return;
++    }
++
++    if (type === 'h2') {
++        if (hosts.length)
++            fields.h2_host = hosts;
++        if (pathRaw)
++            fields.h2_path = pathRaw;
++        return;
++    }
++
++    if (type === 'httpupgrade') {
++        if (hosts.length > 1)
++            warn(warnings, 'Multiple Host values are not supported for HTTPUpgrade, using the first one', 'Несколько значений Host для HTTPUpgrade не поддерживаются, используется первое');
++        if (hosts.length)
++            fields.httpupgrade_host = hosts[0];
++        if (pathRaw)
++            fields.httpupgrade_path = pathRaw;
++        return;
++    }
++
++    if (type === 'splithttp') {
++        if (hosts.length > 1)
++            warn(warnings, 'Multiple Host values are not supported for XHTTP, using the first one', 'Несколько значений Host для XHTTP не поддерживаются, используется первое');
++        if (hosts.length)
++            fields.splithttp_host = hosts[0];
++        if (pathRaw)
++            fields.splithttp_path = pathRaw;
++
++        const mode = String(tp.mode || '').trim().toLowerCase();
++        if (mode && mode !== 'auto')
++            warn(warnings, 'XHTTP mode is not supported by the form and was ignored', 'Режим XHTTP не поддерживается формой и был проигнорирован');
++        if (tp.extra && tp.extra !== '{}' && tp.extra !== 'null')
++            warn(warnings, 'XHTTP extra is not supported by the form and was ignored', 'Параметр XHTTP extra не поддерживается формой и был проигнорирован');
++        if (tp.xmux && tp.xmux !== '{}' && tp.xmux !== 'null')
++            warn(warnings, 'XHTTP xmux is not supported by the form and was ignored', 'Параметр XHTTP xmux не поддерживается формой и был проигнорирован');
++        return;
++    }
++
++    if (type === 'mkcp') {
++        const headers = ['none', 'srtp', 'utp', 'wechat-video', 'dtls', 'wireguard'];
++        fields.mkcp_guise = headers.indexOf(headerType) >= 0 ? headerType : 'none';
++        if (headerType && headers.indexOf(headerType) < 0)
++            warnf(warnings, 'Unsupported mKCP header type "%s" ignored', 'Неподдерживаемый тип заголовка mKCP "%s" проигнорирован', headerType);
++        if (tp.seed)
++            fields.mkcp_seed = String(tp.seed);
++        return;
++    }
++
++    if (type === 'quic') {
++        const qs = String(tp.quicSecurity || 'none').trim().toLowerCase();
++        const qsAllowed = ['none', 'aes-128-gcm', 'chacha20-poly1305'];
++        fields.quic_security = qsAllowed.indexOf(qs) >= 0 ? qs : 'none';
++        if (qsAllowed.indexOf(qs) < 0)
++            warn(warnings, 'Unsupported QUIC security ignored', 'Неподдерживаемый QUIC security проигнорирован');
++        if (tp.key)
++            fields.quic_key = String(tp.key);
++        const headers = ['none', 'srtp', 'utp', 'wechat-video', 'dtls', 'wireguard'];
++        fields.quic_guise = headers.indexOf(headerType) >= 0 ? headerType : 'none';
++        if (headerType && headers.indexOf(headerType) < 0)
++            warn(warnings, 'Unsupported QUIC header type ignored', 'Неподдерживаемый тип заголовка QUIC проигнорирован');
++    }
++}
++
++function setCommon(fields, protocol, host, port, password, alias) {
++    fields.protocol = protocol;
++    fields.server = normHost(host);
++    if (!fields.server)
++        throw new Error(tr('Link has no server address', 'В ссылке нет адреса сервера'));
++    fields.server_port = [port];
++    if (password !== undefined && password !== null)
++        fields.password = String(password);
++    if (alias)
++        fields.alias = alias;
++}
++
++function parseVless(line, u) {
++    const warnings = [];
++    const fields = {};
++    const params = parseQuery(u.search.replace(/^\?/, ''));
++
++    let id = decodeComponent(u.username || '');
++    if (u.password)
++        id += ':' + decodeComponent(u.password);
++    if (!id)
++        throw new Error(tr('VLESS link has no UUID', 'В ссылке VLESS отсутствует UUID'));
++
++    const port = parsePort(u.port);
++    setCommon(fields, 'vless', u.hostname, port, id, decodeFragment(u.hash));
++
++    fields.vless_encryption = pick(params, ['encryption']) || 'none';
++
++    applyTls(fields, 'vless', pick(params, ['security']) || 'none', params, warnings, {
++        allowReality: true,
++        host: fields.server,
++        sni: pick(params, ['sni', 'servername', 'server_name', 'server-name', 'peer'])
++    });
++
++    fields.vless_flow_tls = 'none';
++    fields.vless_flow_reality = 'none';
++
++    const flow = String(pick(params, ['flow']) || '').trim().toLowerCase();
++    if (flow) {
++        if (flow !== 'xtls-rprx-vision' && flow !== 'xtls-rprx-vision-udp443') {
++            warnf(warnings, 'Unsupported VLESS flow "%s" ignored', 'Неподдерживаемый flow VLESS "%s" проигнорирован', flow);
++        } else if (fields.vless_tls === 'tls') {
++            fields.vless_flow_tls = flow;
++        } else if (fields.vless_tls === 'reality') {
++            fields.vless_flow_reality = flow;
++        } else {
++            warn(warnings, 'VLESS flow is ignored without TLS/REALITY', 'Flow VLESS игнорируется без TLS/REALITY');
++        }
++    }
++
++    mapTransport(fields, pick(params, ['type', 'net', 'network']) || 'tcp', transportParamsFromQuery(params), warnings);
++
++    if (pick(params, ['packetencoding', 'packet_encoding']))
++        warn(warnings, 'packetEncoding is not supported by the form and was ignored', 'Параметр packetEncoding не поддерживается формой и был проигнорирован');
++
++    return { fields: fields, warnings: warnings, protocol: 'vless' };
++}
++
++function vmessSecurityAndAid(fields, warnings, scyRaw, aidRaw) {
++    const scy = String(scyRaw == null || scyRaw === '' ? 'auto' : scyRaw).trim().toLowerCase();
++    if (hasOwn(VMESS_SECURITY, scy))
++        fields.vmess_security = VMESS_SECURITY[scy];
++    else {
++        warnf(warnings, 'Unsupported VMess security "%s", using auto', 'Неподдерживаемый VMess security "%s", используется auto', scy);
++        fields.vmess_security = 'auto';
++    }
++
++    let aid = aidRaw != null ? parseInt(aidRaw, 10) : 0;
++    if (isNaN(aid))
++        aid = 0;
++    if ([0, 1, 4, 16, 64, 256].indexOf(aid) < 0) {
++        warnf(warnings, 'Unsupported VMess alterId "%s", using 0', 'Неподдерживаемый VMess alterId "%s", используется 0', aid);
++        aid = 0;
++    }
++    fields.vmess_alter_id = String(aid);
++}
++
++function parseVmessUri(line) {
++    const warnings = [];
++    const fields = {};
++    const u = new URL(line);
++
++    let id = decodeComponent(u.username || '');
++    if (u.password)
++        id += ':' + decodeComponent(u.password);
++    if (!id)
++        throw new Error(tr('VMess link has no user id', 'В ссылке VMess отсутствует id пользователя'));
++
++    const port = parsePort(u.port);
++    setCommon(fields, 'vmess', u.hostname, port, id, decodeFragment(u.hash));
++
++    const params = parseQuery(u.search.replace(/^\?/, ''));
++    vmessSecurityAndAid(fields, warnings,
++        pick(params, ['scy', 'encryption']) || 'auto',
++        pick(params, ['aid', 'alterid', 'alter_id']));
++
++    let security = String(pick(params, ['security', 'tls']) || 'none').trim().toLowerCase();
++    if (security === '1' || security === 'true')
++        security = 'tls';
++
++    applyTls(fields, 'vmess', security, params, warnings, {
++        allowReality: false,
++        host: fields.server,
++        sni: pick(params, ['sni', 'servername', 'server_name', 'server-name', 'peer'])
++    });
++
++    mapTransport(fields, pick(params, ['type', 'net', 'network']) || 'tcp', transportParamsFromQuery(params), warnings);
++
++    if (pick(params, ['packetencoding', 'packet_encoding']))
++        warn(warnings, 'packetEncoding is not supported by the form and was ignored', 'Параметр packetEncoding не поддерживается формой и был проигнорирован');
++
++    return { fields: fields, warnings: warnings, protocol: 'vmess' };
++}
++
++function parseVmess(line) {
++    const warnings = [];
++    const fields = {};
++    const payload = line.slice('vmess://'.length).trim();
++
++    let obj = null;
++    try {
++        const parsed = JSON.parse(b64Decode(payload));
++        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
++            obj = parsed;
++    } catch (e) {
++        obj = null;
++    }
++
++    if (!obj) {
++        try {
++            return parseVmessUri(line);
++        } catch (e) {
++            throw new Error(tr('Invalid VMess link: expected base64 JSON (v2rayN) or URI format', 'Некорректная ссылка VMess: ожидается base64 JSON (v2rayN) или формат URI'));
++        }
++    }
++
++    const port = parsePort(obj.port);
++    const id = String(obj.id == null ? '' : obj.id);
++    if (!id)
++        throw new Error(tr('VMess link has no user id', 'В ссылке VMess отсутствует id пользователя'));
++
++    setCommon(fields, 'vmess', String(obj.add == null ? '' : obj.add), port, id,
++        obj.ps != null ? String(obj.ps) : '');
++
++    vmessSecurityAndAid(fields, warnings,
++        obj.scy != null ? obj.scy : obj.security,
++        obj.aid);
++
++    const tlsRaw = String(obj.tls == null ? '' : obj.tls).trim().toLowerCase();
++    let security = 'none';
++    if (tlsRaw === 'tls' || tlsRaw === '1' || tlsRaw === 'true')
++        security = 'tls';
++    else if (tlsRaw === 'reality')
++        security = 'reality';
++
++    const hostHeader = obj.host != null ? String(obj.host) : '';
++    const firstHostHeader = splitList(hostHeader, ',')[0] || '';
++    const tlsParams = {
++        sni: obj.sni != null && obj.sni !== '' ? String(obj.sni) : (firstHostHeader || undefined),
++        fp: obj.fp != null ? obj.fp : obj.fingerprint,
++        alpn: obj.alpn,
++        allowInsecure: obj.allowInsecure != null ? obj.allowInsecure : obj.insecure
++    };
++
++    applyTls(fields, 'vmess', security, tlsParams, warnings, {
++        allowReality: false,
++        host: fields.server
++    });
++
++    const net = obj.net != null ? String(obj.net) : 'tcp';
++    mapTransport(fields, net, {
++        host: hostHeader,
++        path: obj.path != null ? String(obj.path) : '',
++        serviceName: obj.serviceName != null ? String(obj.serviceName) : '',
++        mode: obj.mode,
++        headerType: obj.type,
++        seed: obj.seed,
++        authority: obj.authority,
++        quicSecurity: obj.quicSecurity,
++        key: obj.key,
++        extra: obj.extra,
++        xmux: obj.xmux
++    }, warnings);
++
++    return { fields: fields, warnings: warnings, protocol: 'vmess' };
++}
++
++function parseTrojan(line, u) {
++    const warnings = [];
++    const fields = {};
++    const params = parseQuery(u.search.replace(/^\?/, ''));
++
++    let password = decodeComponent(u.username || '');
++    if (u.password)
++        password += ':' + decodeComponent(u.password);
++    if (!password)
++        throw new Error(tr('Trojan link has no password', 'В ссылке Trojan отсутствует пароль'));
++
++    const port = parsePort(u.port);
++    setCommon(fields, 'trojan', u.hostname, port, password, decodeFragment(u.hash));
++
++    applyTls(fields, 'trojan', pick(params, ['security']) || 'tls', params, warnings, {
++        allowReality: false,
++        host: fields.server,
++        sni: pick(params, ['sni', 'servername', 'server_name', 'server-name', 'peer'])
++    });
++
++    if (pick(params, ['flow']))
++        warn(warnings, 'Trojan flow is not supported by the form and was ignored', 'Flow Trojan не поддерживается формой и был проигнорирован');
++
++    mapTransport(fields, pick(params, ['type', 'net', 'network']) || 'tcp', transportParamsFromQuery(params), warnings);
++
++    if (pick(params, ['packetencoding', 'packet_encoding']))
++        warn(warnings, 'packetEncoding is not supported by the form and was ignored', 'Параметр packetEncoding не поддерживается формой и был проигнорирован');
++
++    return { fields: fields, warnings: warnings, protocol: 'trojan' };
++}
++
++function decodeSsCredentials(raw) {
++    let s = decodeComponent(raw);
++    if (s.indexOf(':') >= 0)
++        return { method: s.slice(0, s.indexOf(':')), password: s.slice(s.indexOf(':') + 1) };
++
++    const decoded = tryB64Decode(s);
++    if (decoded && decoded.indexOf(':') >= 0)
++        return { method: decoded.slice(0, decoded.indexOf(':')), password: decoded.slice(decoded.indexOf(':') + 1) };
++
++    if (decoded) {
++        const d2 = decodeComponent(decoded);
++        if (d2.indexOf(':') >= 0)
++            return { method: d2.slice(0, d2.indexOf(':')), password: d2.slice(d2.indexOf(':') + 1) };
++    }
++
++    throw new Error(tr('Invalid Shadowsocks credentials', 'Некорректные учётные данные Shadowsocks'));
++}
++
++function parseShadowsocks(line) {
++    const warnings = [];
++    const fields = {};
++
++    let rest = line.slice('ss://'.length);
++    let alias = '';
++
++    const hashIdx = rest.indexOf('#');
++    if (hashIdx >= 0) {
++        alias = decodeComponent(rest.slice(hashIdx + 1));
++        rest = rest.slice(0, hashIdx);
++    }
++
++    let query = '';
++    const qIdx = rest.indexOf('?');
++    if (qIdx >= 0) {
++        query = rest.slice(qIdx + 1);
++        rest = rest.slice(0, qIdx);
++    }
++
++    if (rest.charAt(rest.length - 1) === '/')
++        rest = rest.slice(0, -1);
++
++    let host, port, method, password;
++    const at = rest.lastIndexOf('@');
++
++    if (at >= 0) {
++        const hp = parseHostPort(rest.slice(at + 1));
++        host = hp.host;
++        port = hp.port;
++
++        const cred = decodeSsCredentials(rest.slice(0, at));
++        method = cred.method;
++        password = cred.password;
++    } else {
++        let decoded;
++        try {
++            decoded = b64Decode(rest);
++        } catch (e) {
++            throw new Error(tr('Invalid Shadowsocks link: cannot decode payload', 'Некорректная ссылка Shadowsocks: не удалось декодировать данные'));
++        }
++
++        const at2 = decoded.lastIndexOf('@');
++        if (at2 < 0)
++            throw new Error(tr('Invalid Shadowsocks link: missing server part', 'Некорректная ссылка Shadowsocks: отсутствует адрес сервера'));
++
++        const credStr = decoded.slice(0, at2);
++        const ci = credStr.indexOf(':');
++        if (ci < 0)
++            throw new Error(tr('Invalid Shadowsocks link: missing cipher', 'Некорректная ссылка Shadowsocks: отсутствует шифр'));
++
++        method = credStr.slice(0, ci);
++        password = credStr.slice(ci + 1);
++
++        const hp = parseHostPort(decoded.slice(at2 + 1));
++        host = hp.host;
++        port = hp.port;
++    }
++
++    method = String(method).trim().toLowerCase();
++    if (hasOwn(SS_CIPHER_ALIASES, method))
++        method = SS_CIPHER_ALIASES[method];
++
++    if (SS_CIPHERS.indexOf(method) < 0)
++        throw new Error(fmt(tr('Unsupported Shadowsocks cipher: "%s"', 'Неподдерживаемый шифр Shadowsocks: "%s"'), method));
++
++    setCommon(fields, 'shadowsocks', host, port, password, alias);
++    fields.shadowsocks_security = method;
++
++    const qparams = parseQuery(query);
++    let security = 'none';
++    let sni = undefined;
++    let transport = 'tcp';
++    let tp = {};
++
++    const plugin = pick(qparams, ['plugin']);
++    if (plugin) {
++        const segs = String(plugin).split(';');
++        const pname = segs[0].trim().toLowerCase();
++        const popts = {};
++        let tlsFlag = false;
++
++        for (let i = 1; i < segs.length; i++) {
++            const seg = segs[i].trim();
++            if (!seg)
++                continue;
++            const eq = seg.indexOf('=');
++            if (eq < 0) {
++                if (seg.toLowerCase() === 'tls')
++                    tlsFlag = true;
++                popts[seg.toLowerCase()] = true;
++            } else {
++                popts[seg.slice(0, eq).trim().toLowerCase()] = seg.slice(eq + 1).trim();
++            }
++        }
++
++        if (pname === 'v2ray-plugin' || pname === 'gost-plugin') {
++            const mode = String(pick(popts, ['mode']) || 'websocket').trim().toLowerCase();
++            if (mode !== 'websocket' && mode !== 'ws') {
++                warnf(warnings, 'Shadowsocks plugin mode "%s" is not supported, plugin options ignored', 'Режим плагина Shadowsocks "%s" не поддерживается, параметры плагина проигнорированы', mode);
++            } else {
++                transport = 'ws';
++                tp = {
++                    host: pick(popts, ['host']) || '',
++                    path: pick(popts, ['path']) || '/'
++                };
++                const useTls = tlsFlag || isTruthy(pick(popts, ['tls']));
++                if (useTls) {
++                    security = 'tls';
++                    sni = pick(popts, ['host']) || undefined;
++                    if (isTruthy(pick(popts, ['skip-cert-verify', 'skipcertverify'])))
++                        qparams.allowinsecure = '1';
++                }
++            }
++        } else if (pname === 'obfs-local' || pname === 'simple-obfs' || pname === 'obfs') {
++            warn(warnings, 'shadowsocks obfs plugin is not supported by luci-app-xray, imported without plugin', 'Плагин obfs для Shadowsocks не поддерживается luci-app-xray, сервер импортирован без плагина');
++        } else {
++            warnf(warnings, 'Shadowsocks plugin "%s" is not supported by luci-app-xray, imported without plugin', 'Плагин Shadowsocks "%s" не поддерживается luci-app-xray, сервер импортирован без плагина', pname);
++        }
++    }
++
++    applyTls(fields, 'shadowsocks', security, {
++        sni: sni,
++        allowinsecure: qparams.allowinsecure
++    }, warnings, {
++        allowReality: false,
++        host: fields.server
++    });
++
++    if (transport === 'ws')
++        mapTransport(fields, 'ws', tp, warnings);
++    else
++        mapTransport(fields, 'tcp', {}, warnings);
++
++    return { fields: fields, warnings: warnings, protocol: 'shadowsocks' };
++}
++
++function parseSocks(line) {
++    const warnings = [];
++    const fields = {};
++
++    const generic = parseHysteria2Uri(line);
++    const params = parseQuery(generic.query);
++    const hp = parseHostPort(generic.hostport);
++    const port = hp.port;
++
++    let username = '';
++    let password = '';
++    const userinfo = decodeComponent(generic.userinfo || '');
++
++    if (userinfo) {
++        if (userinfo.indexOf(':') >= 0) {
++            username = userinfo.slice(0, userinfo.indexOf(':'));
++            password = userinfo.slice(userinfo.indexOf(':') + 1);
++        } else {
++            const decoded = tryB64Decode(userinfo);
++            if (decoded && decoded.indexOf(':') >= 0) {
++                username = decoded.slice(0, decoded.indexOf(':'));
++                password = decoded.slice(decoded.indexOf(':') + 1);
++            } else {
++                username = userinfo;
++            }
++        }
++    }
++
++    setCommon(fields, 'socks', hp.host, port, password || undefined, decodeFragment(generic.fragment ? '#' + generic.fragment : ''));
++    if (username)
++        fields.username = username;
++    if (password)
++        fields.password = password;
++
++    applyTls(fields, 'socks', pick(params, ['security']) || 'none', params, warnings, {
++        allowReality: false,
++        host: fields.server,
++        sni: pick(params, ['sni', 'servername', 'server_name', 'server-name'])
++    });
++
++    mapTransport(fields, pick(params, ['type', 'net', 'network']) || 'tcp', transportParamsFromQuery(params), warnings);
++
++    return { fields: fields, warnings: warnings, protocol: 'socks' };
++}
++
++function parseHttpProxy(line, u) {
++    const warnings = [];
++    const fields = {};
++    const params = parseQuery(u.search.replace(/^\?/, ''));
++    const scheme = line.slice(0, line.indexOf('://')).toLowerCase();
++
++    let port;
++    if (u.port)
++        port = parsePort(u.port);
++    else
++        port = scheme === 'https' ? 443 : 80;
++
++    const username = u.username ? decodeComponent(u.username) : '';
++    const password = u.password ? decodeComponent(u.password) : '';
++
++    setCommon(fields, 'http', u.hostname, port, password || undefined, decodeFragment(u.hash));
++    if (username)
++        fields.username = username;
++    if (password)
++        fields.password = password;
++
++    if (u.pathname && u.pathname !== '/' && u.pathname !== '')
++        warn(warnings, 'Proxy URL path is ignored', 'Путь прокси-URL проигнорирован');
++
++    let security = scheme === 'https' ? 'tls' : (pick(params, ['security']) || 'none');
++    applyTls(fields, 'http', security, params, warnings, {
++        allowReality: false,
++        host: fields.server,
++        sni: pick(params, ['sni', 'servername', 'server_name', 'server-name']) || fields.server
++    });
++
++    if (pick(params, ['type', 'net', 'network']))
++        mapTransport(fields, pick(params, ['type', 'net', 'network']), transportParamsFromQuery(params), warnings);
++    else
++        mapTransport(fields, 'tcp', {}, warnings);
++
++    return { fields: fields, warnings: warnings, protocol: 'http' };
++}
++
++function parseHysteria2Uri(line) {
++    const schemeEnd = line.indexOf('://');
++    const scheme = line.slice(0, schemeEnd).toLowerCase();
++    let rest = line.slice(schemeEnd + 3);
++
++    let fragment = '';
++    const hashIdx = rest.indexOf('#');
++    if (hashIdx >= 0) {
++        fragment = rest.slice(hashIdx + 1);
++        rest = rest.slice(0, hashIdx);
++    }
++
++    let query = '';
++    const qIdx = rest.indexOf('?');
++    if (qIdx >= 0) {
++        query = rest.slice(qIdx + 1);
++        rest = rest.slice(0, qIdx);
++    }
++
++    if (rest.charAt(rest.length - 1) === '/')
++        rest = rest.slice(0, -1);
++
++    const at = rest.lastIndexOf('@');
++    const userinfo = at >= 0 ? rest.slice(0, at) : '';
++    const hostport = at >= 0 ? rest.slice(at + 1) : rest;
++
++    return {
++        scheme: scheme,
++        userinfo: userinfo,
++        hostport: hostport,
++        query: query,
++        fragment: fragment
++    };
++}
++
++function parseMbps(value) {
++    const m = String(value == null ? '' : value).trim().match(/^(\d+)\s*(?:mbps|mb\/s|m)?$/i);
++    if (!m)
++        return null;
++    const n = parseInt(m[1], 10);
++    return n > 0 ? n : null;
++}
++
++function isValidPortRange(value) {
++    const m = String(value).trim().match(/^(\d+)(?:-(\d+))?$/);
++    if (!m)
++        return false;
++    const a = parseInt(m[1], 10);
++    const b = m[2] != null ? parseInt(m[2], 10) : a;
++    return a >= 1 && a <= 65535 && b >= 1 && b <= 65535 && a <= b;
++}
++
++function parseHysteria2(line) {
++    const warnings = [];
++    const fields = {};
++
++    let auth, host, port, query, fragment;
++
++    const generic = parseHysteria2Uri(line);
++    query = generic.query;
++    fragment = generic.fragment;
++
++    const hp = generic.hostport;
++    let portList = '';
++    if (hp.charAt(0) === '[') {
++        const end = hp.indexOf(']');
++        if (end < 0)
++            throw new Error(tr('Invalid IPv6 address in link', 'Некорректный IPv6-адрес в ссылке'));
++        host = hp.slice(1, end);
++        const rest = hp.slice(end + 1);
++        if (rest.charAt(0) === ':')
++            portList = rest.slice(1);
++    } else {
++        const idx = hp.lastIndexOf(':');
++        if (idx < 0)
++            throw new Error(tr('Hysteria2 link has no port', 'В ссылке Hysteria2 не указан порт'));
++        host = hp.slice(0, idx);
++        portList = hp.slice(idx + 1);
++    }
++
++    const portParts = portList.split(',');
++    let firstPort = portParts[0];
++    let mportCandidate = '';
++
++    if (firstPort.indexOf('-') >= 0) {
++        mportCandidate = portList;
++        firstPort = firstPort.slice(0, firstPort.indexOf('-'));
++    } else if (portParts.length > 1) {
++        mportCandidate = portParts.slice(1).join(',');
++    }
++
++    port = parsePort(firstPort);
++    if (mportCandidate)
++        query = (query ? query + '&' : '') + 'mport=' + encodeURIComponent(mportCandidate);
++
++    auth = decodeComponent(generic.userinfo);
++    if (!auth)
++        throw new Error(tr('Hysteria2 link has no password', 'В ссылке Hysteria2 отсутствует пароль'));
++
++    setCommon(fields, 'hysteria', host, port, auth, decodeFragment(fragment ? '#' + fragment : ''));
++    fields.transport = 'hysteria';
++
++    const params = parseQuery(query);
++
++    fields.hysteria_tls = 'tls';
++    const sni = pick(params, ['sni', 'peer']) || fields.server;
++    if (sni)
++        fields.hysteria_tls_host = String(sni);
++    fields.hysteria_tls_insecure = isTruthy(pick(params, ['insecure', 'allowinsecure', 'allow_insecure'])) ? '1' : '0';
++
++    const alpn = pick(params, ['alpn']);
++    if (alpn !== undefined) {
++        const list = splitList(alpn);
++        if (list.length)
++            fields.hysteria_tls_alpn = list;
++    }
++
++    const fp = pick(params, ['fp', 'fingerprint']);
++    if (fp !== undefined) {
++        const f = String(fp).toLowerCase();
++        if (FINGERPRINTS.indexOf(f) >= 0)
++            fields.hysteria_tls_fingerprint = f;
++        else {
++            warnf(warnings, 'Unknown TLS fingerprint "%s" ignored', 'Неизвестный отпечаток TLS "%s" проигнорирован', f);
++        }
++    }
++
++    if (pick(params, ['pinsha256', 'pin_sha256', 'pin-sha256'])) {
++        warn(warnings, 'pinSHA256 is not supported by luci-app-xray and was ignored', 'pinSHA256 не поддерживается luci-app-xray и был проигнорирован');
++    }
++
++    if (pick(params, ['obfs'])) {
++        warn(warnings, 'Hysteria2 obfs is not supported by luci-app-xray and was ignored', 'Hysteria2 obfs не поддерживается luci-app-xray и был проигнорирован');
++    }
++
++    const up = pick(params, ['upmbps', 'up_mbps', 'up']);
++    if (up !== undefined) {
++        const n = parseMbps(up);
++        if (n !== null) {
++            fields.hysteria_up = String(n);
++        } else {
++            warn(warnings, 'Invalid Hysteria2 upload speed ignored', 'Некорректная скорость отдачи Hysteria2 проигнорирована');
++        }
++    }
++
++    const down = pick(params, ['downmbps', 'down_mbps', 'down']);
++    if (down !== undefined) {
++        const n = parseMbps(down);
++        if (n !== null) {
++            fields.hysteria_down = String(n);
++        } else {
++            warn(warnings, 'Invalid Hysteria2 download speed ignored', 'Некорректная скорость загрузки Hysteria2 проигнорирована');
++        }
++    }
++
++    const mport = pick(params, ['mport', 'ports']);
++    if (mport !== undefined) {
++        const mp = String(mport).trim();
++        if (isValidPortRange(mp)) {
++            fields.hysteria_udphop_port = mp;
++
++            let interval = 30;
++            const intervalRaw = pick(params, ['mport_interval', 'mport-interval']);
++            if (intervalRaw !== undefined) {
++                const iv = String(intervalRaw).trim();
++                if (/^\d+$/.test(iv) && parseInt(iv, 10) > 0)
++                    interval = parseInt(iv, 10);
++                else
++                    warn(warnings, 'Invalid Hysteria2 port hopping interval ignored, using 30', 'Некорректный интервал смены портов Hysteria2 проигнорирован, используется 30');
++            }
++            fields.hysteria_udphop_interval = String(interval);
++        } else {
++            warn(warnings, 'Hysteria2 port hopping list is not supported by the form and was ignored', 'Список портов Hysteria2 не поддерживается формой и был проигнорирован');
++        }
++    }
++
++    return { fields: fields, warnings: warnings, protocol: 'hysteria' };
++}
++
++const UNSUPPORTED_SCHEMES = {
++    tuic: 'TUIC is not supported by luci-app-xray (use Re:HomeProxy or Podkop)',
++    naive: 'NaiveProxy is not supported by luci-app-xray (use Re:HomeProxy or NaiveProxy)',
++    naiveproxy: 'NaiveProxy is not supported by luci-app-xray (use Re:HomeProxy or NaiveProxy)',
++    mieru: 'Mieru is not supported by luci-app-xray (use Re:HomeProxy or Mieru)',
++    wireguard: 'WireGuard links are not supported by luci-app-xray',
++    vpn: 'AmneziaVPN links are not supported by luci-app-xray (use Re:HomeProxy or AmneziaWG)',
++    ssh: 'SSH links are not supported by luci-app-xray',
++    socks4: 'SOCKS4 links are not supported by luci-app-xray (only SOCKS5)',
++    hysteria: 'Hysteria v1 links are not supported by luci-app-xray (only Hysteria 2: hysteria2:// or hy2://)'
++};
++
++const UNSUPPORTED_SCHEMES_RU = {
++    tuic: 'TUIC не поддерживается luci-app-xray (используйте Re:HomeProxy или Podkop)',
++    naive: 'NaiveProxy не поддерживается luci-app-xray (используйте Re:HomeProxy или NaiveProxy)',
++    naiveproxy: 'NaiveProxy не поддерживается luci-app-xray (используйте Re:HomeProxy или NaiveProxy)',
++    mieru: 'Mieru не поддерживается luci-app-xray (используйте Re:HomeProxy или Mieru)',
++    wireguard: 'Ссылки WireGuard не поддерживаются luci-app-xray',
++    vpn: 'Ссылки AmneziaVPN не поддерживаются luci-app-xray (используйте Re:HomeProxy или AmneziaWG)',
++    ssh: 'Ссылки SSH не поддерживаются luci-app-xray',
++    socks4: 'Ссылки SOCKS4 не поддерживаются luci-app-xray (только SOCKS5)',
++    hysteria: 'Ссылки Hysteria v1 не поддерживаются luci-app-xray (только Hysteria 2: hysteria2:// или hy2://)'
++};
++
++function parseShareLink(text) {
++    const raw = String(text == null ? '' : text).trim();
++    if (!raw)
++        return { error: tr('Empty link', 'Пустая ссылка') };
++
++    const m = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i);
++    if (!m)
++        return { error: tr('Not a valid link (expected scheme://...)', 'Не похоже на ссылку (ожидается scheme://...)') };
++
++    const scheme = m[1].toLowerCase();
++
++    try {
++        if (hasOwn(UNSUPPORTED_SCHEMES, scheme))
++            return { error: tr(UNSUPPORTED_SCHEMES[scheme], UNSUPPORTED_SCHEMES_RU[scheme]) };
++
++        if (scheme === 'vmess')
++            return parseVmess(raw);
++
++        if (scheme === 'ss')
++            return parseShadowsocks(raw);
++
++        if (scheme === 'hysteria2' || scheme === 'hy2')
++            return parseHysteria2(raw);
++
++        if (scheme === 'socks' || scheme === 'socks5')
++            return parseSocks(raw);
++
++        let u;
++        try {
++            u = new URL(raw);
++        } catch (e) {
++            throw new Error(fmt(tr('Invalid link syntax: %s', 'Некорректный синтаксис ссылки: %s'), e.message));
++        }
++
++        if (scheme === 'vless')
++            return parseVless(raw, u);
++        if (scheme === 'trojan')
++            return parseTrojan(raw, u);
++        if (scheme === 'http' || scheme === 'https')
++            return parseHttpProxy(raw, u);
++
++        return { error: fmt(tr('Unsupported link scheme: %s', 'Неподдерживаемая схема ссылки: %s'), scheme) };
++    } catch (e) {
++        return { error: e && e.message ? e.message : String(e) };
++    }
++}
++
++function parseShareLinks(text) {
++    const lines = String(text == null ? '' : text).split(/\r?\n/);
++    const results = [];
++
++    for (let i = 0; i < lines.length; i++) {
++        const raw = lines[i].trim();
++        if (!raw || raw.charAt(0) === '#')
++            continue;
++        const parsed = parseShareLink(raw);
++        parsed.line = i + 1;
++        parsed.raw = raw;
++        results.push(parsed);
++    }
++
++    return results;
++}
++
++function truncateLabel(value) {
++    const s = String(value == null ? '' : value);
++    return s.length > 70 ? s.slice(0, 67) + '...' : s;
++}
++
++function resultLabel(r) {
++    if (r.fields) {
++        if (r.fields.alias)
++            return truncateLabel(r.fields.alias);
++        if (r.fields.server)
++            return truncateLabel(r.fields.server + (r.fields.server_port && r.fields.server_port.length ? ':' + r.fields.server_port[0] : ''));
++    }
++
++    const raw = String(r.raw || '');
++    const m = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i);
++    if (m)
++        return m[1].toLowerCase() + '://';
++    return truncateLabel(raw);
++}
++
++function renderImportSummary(results, imported) {
++    const lines = [];
++
++    results.forEach(function(r) {
++        if (r.error) {
++            lines.push(E('li', { 'style': 'color:#c00' }, [
++                fmt(tr('Line %s (%s): %s', 'Строка %s (%s): %s'), r.line, resultLabel(r), r.error)
++            ]));
++        } else if (r.warnings && r.warnings.length) {
++            lines.push(E('li', {}, [
++                fmt(tr('Line %s (%s): imported with warnings:', 'Строка %s (%s): импортировано с предупреждениями:'), r.line, resultLabel(r)),
++                E('ul', {}, r.warnings.map(function(w) { return E('li', {}, [ w ]); }))
++            ]));
++        }
++    });
++
++    const children = [];
++    if (imported > 0)
++        children.push(E('p', {}, fmt(tr('Imported servers: %s', 'Импортировано серверов: %s'), imported)));
++    if (lines.length)
++        children.push(E('ul', {}, lines));
++
++    return E('div', {}, children);
++}
++
++function applyFields(section, fields) {
++    const config = section.uciconfig ?? section.map.config ?? 'xray_core';
++    const sectionType = section.sectiontype || 'servers';
++    const sid = section.map.data.add(config, sectionType);
++
++    Object.keys(fields).forEach(function(key) {
++        const value = fields[key];
++        if (value === undefined || value === null || value === '')
++            return;
++        if (Array.isArray(value) && value.length === 0)
++            return;
++        section.map.data.set(config, sid, key, value);
++    });
++
++    return sid;
++}
++
++function openImportDialog(section) {
++    const textarea = E('textarea', {
++        'class': 'cbi-input-textarea',
++        'rows': 10,
++        'style': 'width:100%;font-family:monospace;white-space:pre;'
++    });
++    const message = E('div', { 'style': 'margin-top:.5em' });
++
++    const importButton = E('button', {
++        'class': 'btn cbi-button cbi-button-save',
++        'click': doImport
++    }, [ tr('Import', 'Импортировать') ]);
++
++    function doImport() {
++        if (importButton.disabled)
++            return Promise.resolve();
++
++        message.textContent = '';
++
++        const results = parseShareLinks(textarea.value);
++        if (results.length === 0) {
++            message.appendChild(E('p', { 'class': 'alert-message warning' }, [
++                tr('Paste at least one link', 'Вставьте хотя бы одну ссылку')
++            ]));
++            return Promise.resolve();
++        }
++
++        const ok = results.filter(function(r) { return r.fields; });
++        if (ok.length === 0) {
++            message.appendChild(renderImportSummary(results, 0));
++            return Promise.resolve();
++        }
++
++        importButton.disabled = true;
++
++        const created = [];
++        const apply = function() {
++            ok.forEach(function(r) {
++                created.push(applyFields(section, r.fields));
++            });
++        };
++
++        return section.map.save(apply, true).then(function() {
++            const hasIssues = results.some(function(r) {
++                return r.error || (r.warnings && r.warnings.length);
++            });
++
++            if (hasIssues) {
++                ui.showModal(tr('Import from link', 'Импорт из ссылки'), [
++                    renderImportSummary(results, ok.length),
++                    E('div', { 'class': 'right' }, [
++                        E('button', {
++                            'class': 'btn cbi-button cbi-button-neutral',
++                            'click': ui.hideModal
++                        }, [ tr('Close', 'Закрыть') ])
++                    ])
++                ]);
++            } else {
++                ui.hideModal();
++            }
++        }).catch(function(e) {
++            const config = section.uciconfig ?? section.map.config ?? 'xray_core';
++            created.forEach(function(sid) {
++                try {
++                    section.map.data.remove(config, sid);
++                } catch (err) {
++                    /* ignore cleanup errors */
++                }
++            });
++            message.appendChild(E('p', { 'class': 'alert-message warning' }, [
++                fmt(tr('Failed to save imported links: %s', 'Не удалось сохранить импортированные ссылки: %s'), e && e.message ? e.message : String(e))
++            ]));
++            importButton.disabled = false;
++        });
++    }
++
++    ui.showModal(tr('Import from link', 'Импорт из ссылки'), [
++        E('div', {}, [
++            E('p', {}, [
++                tr('Paste one or more proxy links (one per line):', 'Вставьте одну или несколько ссылок (по одной на строку):')
++            ]),
++            textarea,
++            E('p', { 'style': 'opacity:.75' }, [
++                tr('Supported links: vless://, vmess://, trojan://, ss://, socks:// / socks5://, http:// / https://, hysteria2:// / hy2://',
++                   'Поддерживаются ссылки: vless://, vmess://, trojan://, ss://, socks:// / socks5://, http:// / https://, hysteria2:// / hy2://')
++            ]),
++            message
++        ]),
++        E('div', { 'class': 'right' }, [
++            E('button', {
++                'class': 'btn cbi-button cbi-button-neutral',
++                'data-modal-cancel': true,
++                'click': ui.hideModal
++            }, [ tr('Cancel', 'Отмена') ]),
++            ' ',
++            importButton
++        ])
++    ]);
++}
++
++return baseclass.extend({
++    tr: tr,
++    parseShareLink: parseShareLink,
++    parseShareLinks: parseShareLinks,
++    openImportDialog: openImportDialog
++});

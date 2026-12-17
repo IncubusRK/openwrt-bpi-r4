@@ -5,11 +5,14 @@
 #
 # 1. Clone the custom package repos (HEAD) needed by the variant:
 #    NAND only needs zapret2 / awg / argon; FULL clones everything.
+#    luci-app-xray is an exception: it is pinned to the commit targeted by
+#    patches/luci-app-xray so the local patches stay applicable.
 #    FULL also materializes package/podkop-engine — podkop's own sing-box build
 #    with the XHTTP transport and Xray-compatible REALITY (stock sing-box has
 #    no XHTTP, and the providers require it).
-#    Local patches (patches/awg-openwrt/*.patch) are applied to the awg-openwrt
-#    clone in name order; the directory is optional.
+#    Local patches (patches/awg-openwrt/*.patch, patches/luci-app-xray/*.patch)
+#    are applied to the corresponding clones in name order; the directories
+#    are optional.
 # 2. Mode safety net: strip group/other write (rpcd skips world-writable
 #    ucode plugins), keep uci-defaults, libexec workers and our files/ helpers
 #    executable.
@@ -39,39 +42,60 @@ clone_full() {
 	[ -d "$1" ] || git clone "$2" "$1"
 }
 
+# Apply local patches (kept in this repo) to a cloned package in name order;
+# the directory may not exist yet while a patch is still being prepared.
+apply_local_patches() {
+	target="$1"
+	name="$2"
+	patchdir="$REPO_DIR/patches/$name"
+	[ -d "$patchdir" ] || return 0
+	plist="${TMPDIR:-/tmp}/$name-patches.txt"
+	LC_ALL=C ls -1 "$patchdir"/*.patch 2>/dev/null |
+		LC_ALL=C sort > "$plist" || true
+	while IFS= read -r p; do
+		[ -n "$p" ] && [ -f "$p" ] || continue
+		# Skip patches that are already applied (reused package clones).
+		if git -C "$target" apply --reverse --check "$p" 2>/dev/null; then
+			continue
+		fi
+		git -C "$target" apply --check "$p" || {
+			echo "ERROR: patch does not apply: $p" >&2
+			exit 1
+		}
+		git -C "$target" apply "$p"
+	done < "$plist"
+	rm -f "$plist"
+}
+
 # Needed by both FULL and NAND.
 clone zapret2-openwrt  https://github.com/1andrevich/zapret2-openwrt
 clone awg-openwrt      https://github.com/slava-shchipunov/awg-openwrt
 clone luci-theme-argon https://github.com/jerrykuku/luci-theme-argon
 CLONED="zapret2-openwrt awg-openwrt luci-theme-argon"
 
-# Local patches for awg-openwrt (kept in this repo). Apply them in name order;
-# the directory may not exist yet while a patch is still being prepared.
-AWG_DIR=$PWD/awg-openwrt
-if [ -d "$REPO_DIR/patches/awg-openwrt" ]; then
-	plist="${TMPDIR:-/tmp}/awg-openwrt-patches.txt"
-	LC_ALL=C ls -1 "$REPO_DIR"/patches/awg-openwrt/*.patch 2>/dev/null |
-		LC_ALL=C sort > "$plist" || true
-	while IFS= read -r p; do
-		[ -n "$p" ] && [ -f "$p" ] || continue
-		git -C "$AWG_DIR" apply --check "$p" || {
-			echo "ERROR: patch does not apply: $p" >&2
-			exit 1
-		}
-		git -C "$AWG_DIR" apply "$p"
-	done < "$plist"
-	rm -f "$plist"
-fi
+apply_local_patches "$PWD/awg-openwrt" awg-openwrt
 
 if [ "$VARIANT" = full ]; then
 	clone OpenClash           https://github.com/vernesong/OpenClash
 	clone podkop              https://github.com/itdoginfo/podkop
 	clone homeproxy-hiddify   https://github.com/1andrevich/homeproxy-hiddify
-	clone luci-app-xray       https://github.com/yichya/luci-app-xray
+	XRAY_COMMIT=4d5a6fd7fc4d2fbbcd7f70f1319da06b91ec1d56
+	if [ ! -d luci-app-xray ]; then
+		git clone https://github.com/yichya/luci-app-xray luci-app-xray
+		git -C luci-app-xray checkout --detach "$XRAY_COMMIT"
+	else
+		xray_head=$(git -C luci-app-xray rev-parse HEAD 2>/dev/null || true)
+		if [ "$xray_head" != "$XRAY_COMMIT" ]; then
+			echo "ERROR: luci-app-xray is at ${xray_head:-unknown}, expected $XRAY_COMMIT; remove package/luci-app-xray to re-clone" >&2
+			exit 1
+		fi
+	fi
 	clone podkop-engine-src   https://github.com/podkop-net/podkop-engine
 	clone_full luci-app-geodata    https://github.com/IncubusRK/luci-app-geodata
 	clone_full luci-app-naiveproxy https://github.com/IncubusRK/luci-app-naiveproxy
 	clone_full openwrt-mieru       https://github.com/IncubusRK/openwrt-mieru
+
+	apply_local_patches "$PWD/luci-app-xray" luci-app-xray
 
 	# diskman: only the application subdir — the repo root carries its own
 	# Parted.Makefile which conflicts with the official parted package.
