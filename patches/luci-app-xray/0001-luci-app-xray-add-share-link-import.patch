@@ -10,6 +10,32 @@ index c342c6e..8489f26 100644
  	$(INSTALL_DATA) ./root/www/luci-static/resources/view/xray/shared.js $(1)/www/luci-static/resources/view/xray/shared.js
  	$(INSTALL_DATA) ./root/www/luci-static/resources/view/xray/transport.js $(1)/www/luci-static/resources/view/xray/transport.js
  	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
+diff --git a/core/root/etc/uci-defaults/xray_core b/core/root/etc/uci-defaults/xray_core
+index 50cf2da..a7f7eb2 100644
+--- a/core/root/etc/uci-defaults/xray_core
++++ b/core/root/etc/uci-defaults/xray_core
+@@ -1,4 +1,21 @@
+ #!/bin/sh
++# Clean up malformed bridge sections accidentally created by the share-link
++# import in earlier luci-app-xray builds (import must create servers entries).
++while :; do
++	bad=""
++	for sec in $(uci -q show xray_core | sed -n 's/^xray_core\.\([^=]*\)=bridge$/\1/p'); do
++		proto=$(uci -q get "xray_core.$sec.protocol")
++		domain=$(uci -q get "xray_core.$sec.domain")
++		redirect=$(uci -q get "xray_core.$sec.redirect")
++		if [ -n "$proto" ] && [ -z "$domain" ] && [ -z "$redirect" ]; then
++			bad="$sec"
++			break
++		fi
++	done
++	[ -n "$bad" ] || break
++	uci -q delete "xray_core.$bad"
++done
++
+ uci get xray_core.@general[-1] >/dev/null 2>&1 || uci add xray_core general >/dev/null 2>&1
+ uci commit xray_core
+ uci -q batch <<-EOF >/dev/null
 diff --git a/core/root/usr/share/xray/common/stream.mjs b/core/root/usr/share/xray/common/stream.mjs
 index 4a99efd..d5273e2 100644
 --- a/core/root/usr/share/xray/common/stream.mjs
@@ -42,7 +68,7 @@ index 6603d2f..f7efba4 100644
                              }
                          ]
 diff --git a/core/root/www/luci-static/resources/view/xray/core.js b/core/root/www/luci-static/resources/view/xray/core.js
-index 213eeaa..7f20bb1 100644
+index 213eeaa..104a236 100644
 --- a/core/root/www/luci-static/resources/view/xray/core.js
 +++ b/core/root/www/luci-static/resources/view/xray/core.js
 @@ -6,6 +6,7 @@
@@ -53,10 +79,11 @@ index 213eeaa..7f20bb1 100644
  'require view.xray.shared as shared';
  'require view.xray.transport as transport';
  
-@@ -183,6 +184,21 @@ return view.extend({
+@@ -183,6 +184,22 @@ return view.extend({
          ss.anonymous = true;
          ss.addremove = true;
  
++        const servers_section = ss;
 +        const orig_render_section_add = ss.renderSectionAdd;
 +        ss.renderSectionAdd = function(extra_class) {
 +            const createEl = orig_render_section_add.call(this, extra_class);
@@ -64,9 +91,9 @@ index 213eeaa..7f20bb1 100644
 +                'type': 'button',
 +                'class': 'cbi-button cbi-button-action',
 +                'title': sharelink.tr('Import from link', 'Импорт из ссылки'),
-+                'disabled': ss.map.readonly || null,
++                'disabled': servers_section.map.readonly || null,
 +                'click': function() {
-+                    return sharelink.openImportDialog(ss);
++                    return sharelink.openImportDialog(servers_section);
 +                }
 +            }, [ sharelink.tr('Import from link', 'Импорт из ссылки') ]));
 +            return createEl;
@@ -90,10 +117,10 @@ index ad68a23..f20a1d9 100644
          }
 diff --git a/core/root/www/luci-static/resources/view/xray/sharelink.js b/core/root/www/luci-static/resources/view/xray/sharelink.js
 new file mode 100644
-index 0000000..b9b250b
+index 0000000..f1b27f9
 --- /dev/null
 +++ b/core/root/www/luci-static/resources/view/xray/sharelink.js
-@@ -0,0 +1,1327 @@
+@@ -0,0 +1,1334 @@
 +'use strict';
 +'require baseclass';
 +'require ui';
@@ -1357,7 +1384,14 @@ index 0000000..b9b250b
 +            });
 +        };
 +
-+        return section.map.save(apply, true).then(function() {
++        apply();
++
++        // Save only the pending UCI changes and re-render without parsing the
++        // whole form: unrelated invalid/empty fields elsewhere must not block
++        // importing links.
++        return section.map.data.save().then(function() {
++            return section.map.render();
++        }).then(function() {
 +            const hasIssues = results.some(function(r) {
 +                return r.error || (r.warnings && r.warnings.length);
 +            });
