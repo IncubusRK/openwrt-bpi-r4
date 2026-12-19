@@ -195,6 +195,20 @@ jobs:
           test -f files/etc/uci-defaults/99-proxy-safe-defaults
           test -f files/etc/adguardhome/adguardhome.yaml
           test -f files/usr/share/rpcd/acl.d/luci-file-rpc.json
+          # passwall_packages is build-time only (naiveproxy) and is not hosted
+          # on downloads.openwrt.org; it must not leak into the runtime apk
+          # feed list (otherwise `apk update` fails with wget 8 / 404).
+          DF=$(find build_dir -path '*/etc/apk/repositories.d/distfeeds.list' -type f 2>/dev/null | head -n 1)
+          if [ -n "$DF" ]; then
+            if grep -q 'passwall_packages' "$DF"; then
+              echo "ERROR: $DF references build-only feed passwall_packages" >&2
+              exit 1
+            fi
+            grep -q '/base/packages.adb' "$DF"
+            echo "distfeeds.list checked: no passwall_packages entry"
+          else
+            echo "::warning::distfeeds.list not found under build_dir; feed check skipped"
+          fi
           if [ "${{ matrix.variant }}" = full ]; then
             sha256sum files/usr/share/v2ray/geoip.dat files/usr/share/v2ray/geosite.dat
             # podkop-engine-full must be built WITHOUT NaiveProxy: that needs

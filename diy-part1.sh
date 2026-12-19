@@ -6,8 +6,11 @@
 # 1. Drop feeds nothing in the composition uses: telephony, video (the video
 #    feed's qt5/qt6 Config.in also produces Kconfig recursive-dependency noise),
 #    and the passwall LuCI feeds (luci-app-passwall/passwall2 are NOT selected).
-#    NOTE: passwall_packages stays — it is the only source of the naiveproxy
+#    NOTE: passwall_packages stays - it is the only source of the naiveproxy
 #    binary (prebuilt klzgrad/naiveproxy); it is not "passwall the proxy app".
+#    It is build-time only and not hosted on downloads.openwrt.org, so the
+#    seed configs disable CONFIG_FEED_passwall_packages to keep it out of
+#    /etc/apk/repositories.d/distfeeds.list (otherwise apk update fails).
 # 2. Switch git.openwrt.org feed URLs to GitHub mirrors, PRESERVING the
 #    ";branch" suffix (the openwrt-25.12 tree pins feeds to ;openwrt-25.12 —
 #    dropping the suffix would silently track the default branch instead).
