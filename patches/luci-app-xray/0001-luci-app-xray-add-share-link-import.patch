@@ -117,10 +117,10 @@ index ad68a23..f20a1d9 100644
          }
 diff --git a/core/root/www/luci-static/resources/view/xray/sharelink.js b/core/root/www/luci-static/resources/view/xray/sharelink.js
 new file mode 100644
-index 0000000..f1b27f9
+index 0000000..18668ec
 --- /dev/null
 +++ b/core/root/www/luci-static/resources/view/xray/sharelink.js
-@@ -0,0 +1,1334 @@
+@@ -0,0 +1,1538 @@
 +'use strict';
 +'require baseclass';
 +'require ui';
@@ -431,6 +431,211 @@ index 0000000..f1b27f9
 +        warn(warnings, 'allowInsecure is ignored for REALITY', 'allowInsecure игнорируется для REALITY');
 +}
 +
++function parseJsonObject(value) {
++    if (value === undefined || value === null)
++        return { ok: true, value: {} };
++    if (typeof value === 'object') {
++        if (!Array.isArray(value))
++            return { ok: true, value: value };
++        return { ok: false };
++    }
++    if (typeof value !== 'string')
++        return { ok: false };
++
++    const s = value.trim();
++    if (!s || s === 'null')
++        return { ok: true, value: {} };
++
++    try {
++        const parsed = JSON.parse(s);
++        if (parsed === null)
++            return { ok: true, value: {} };
++        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
++            return { ok: true, value: parsed };
++    } catch (e) {}
++    return { ok: false };
++}
++
++function xhttpRangeEquals(value, from, to) {
++    if (value === undefined || value === null)
++        return from === 0 && to === 0;
++
++    if (typeof value === 'number') {
++        return isFinite(value) && Math.trunc(value) === from && from === to;
++    } else if (typeof value === 'string') {
++        const m = value.trim().match(/^(-?\d+)(?:\s*-\s*(-?\d+))?$/);
++        if (!m)
++            return false;
++        const a = parseInt(m[1], 10);
++        const b = m[2] !== undefined ? parseInt(m[2], 10) : a;
++        return a === from && b === to;
++    } else if (typeof value === 'object' && !Array.isArray(value) &&
++               hasOwn(value, 'from') && hasOwn(value, 'to')) {
++        return Number(value.from) === from && Number(value.to) === to;
++    }
++    return false;
++}
++
++function xhttpBoolEquals(value, expected) {
++    if (value === undefined || value === null)
++        return expected === false;
++    if (typeof value === 'boolean')
++        return value === expected;
++    if (typeof value === 'string') {
++        const s = value.trim().toLowerCase();
++        if (s === 'true')
++            return expected === true;
++        if (s === 'false')
++            return expected === false;
++    }
++    return false;
++}
++
++function xhttpIntEquals(value, expected) {
++    if (value === undefined || value === null)
++        return expected === 0;
++    if (typeof value === 'number')
++        return isFinite(value) && Math.floor(value) === value && value === expected;
++    if (typeof value === 'string' && /^-?\d+$/.test(value.trim()))
++        return parseInt(value, 10) === expected;
++    return false;
++}
++
++function xhttpStringEquals(value, allowed) {
++    if (value === undefined || value === null)
++        return allowed.indexOf('') >= 0;
++    return typeof value === 'string' && allowed.indexOf(value.trim()) >= 0;
++}
++
++function xhttpEmptyValue(value) {
++    if (value === undefined || value === null)
++        return true;
++    if (typeof value === 'object' && !Array.isArray(value))
++        return Object.keys(value).length === 0;
++    if (typeof value === 'string')
++        return value.trim() === '';
++    return false;
++}
++
++function xhttpXmuxIsDefault(value) {
++    if (xhttpEmptyValue(value))
++        return true;
++    if (typeof value !== 'object' || Array.isArray(value))
++        return false;
++
++    const ranges = {
++        maxconcurrency: [0, 0],
++        maxconnections: [0, 0],
++        cmaxreusetimes: [0, 0],
++        hmaxrequesttimes: [0, 0],
++        hmaxreusablesecs: [0, 0]
++    };
++    let ok = true;
++    Object.keys(value).forEach(function(k) {
++        const key = k.toLowerCase();
++        if (hasOwn(ranges, key)) {
++            if (!xhttpRangeEquals(value[k], ranges[key][0], ranges[key][1]))
++                ok = false;
++        } else if (key === 'hkeepaliveperiod') {
++            if (!xhttpIntEquals(value[k], 0))
++                ok = false;
++        }
++    });
++    return ok;
++}
++
++/* Returns true when an XHTTP `extra` object only repeats Xray defaults
++ * (unknown fields are ignored by Xray's JSON decoder as well). */
++function xhttpExtraIsDefault(obj) {
++    const ranges = {
++        xpaddingbytes: [100, 1000],
++        scmaxeachpostbytes: [1000000, 1000000],
++        scminpostsintervalms: [30, 30],
++        scstreamupserversecs: [20, 80],
++        sessionidlength: [0, 0],
++        uplinkchunksize: [0, 0]
++    };
++    const ints = {
++        scmaxbufferedposts: 30,
++        servermaxheaderbytes: 8192
++    };
++    const bools = {
++        nogrpcheader: false,
++        nosseheader: false,
++        xpaddingobfsmode: false
++    };
++    const strings = {
++        xpaddingkey: [''],
++        xpaddingheader: [''],
++        xpaddingplacement: [''],
++        xpaddingmethod: [''],
++        uplinkhttpmethod: ['', 'POST'],
++        sessionidplacement: ['', 'path'],
++        sessionidkey: [''],
++        sessionidtable: [''],
++        seqplacement: ['', 'path'],
++        seqkey: [''],
++        uplinkdataplacement: ['', 'body'],
++        uplinkdatakey: ['']
++    };
++
++    const ignored = {
++        host: true, path: true, mode: true
++    };
++
++    let isDefault = true;
++    Object.keys(obj).forEach(function(k) {
++        const key = k.toLowerCase();
++        const value = obj[k];
++
++        if (hasOwn(ignored, key))
++            return;
++        if (hasOwn(ranges, key)) {
++            if (!xhttpRangeEquals(value, ranges[key][0], ranges[key][1]))
++                isDefault = false;
++        } else if (hasOwn(ints, key)) {
++            if (!xhttpIntEquals(value, ints[key]))
++                isDefault = false;
++        } else if (hasOwn(bools, key)) {
++            if (!xhttpBoolEquals(value, bools[key]))
++                isDefault = false;
++        } else if (hasOwn(strings, key)) {
++            if (!xhttpStringEquals(value, strings[key]))
++                isDefault = false;
++        } else if (key === 'xmux') {
++            if (!xhttpXmuxIsDefault(value))
++                isDefault = false;
++        } else if (key === 'headers' || key === 'downloadsettings' || key === 'h2params') {
++            if (!xhttpEmptyValue(value))
++                isDefault = false;
++        }
++    });
++
++    return isDefault;
++}
++
++function applyXhttpExtra(fields, extraRaw, warnings) {
++    if (extraRaw === undefined || extraRaw === null || extraRaw === '')
++        return;
++
++    const parsed = parseJsonObject(extraRaw);
++    if (!parsed.ok) {
++        warn(warnings, 'Invalid XHTTP extra JSON ignored', 'Некорректный JSON в параметре XHTTP extra проигнорирован');
++        return;
++    }
++
++    if (Object.keys(parsed.value).length === 0 || xhttpExtraIsDefault(parsed.value))
++        return;
++
++    fields.custom_config = JSON.stringify({
++        streamSettings: {
++            splithttpSettings: {
++                extra: parsed.value
++            }
++        }
++    });
++}
++
 +function mapTransport(fields, network, tp, warnings) {
 +    tp = tp || {};
 +
@@ -524,8 +729,7 @@ index 0000000..f1b27f9
 +        const mode = String(tp.mode || '').trim().toLowerCase();
 +        if (mode && mode !== 'auto')
 +            warn(warnings, 'XHTTP mode is not supported by the form and was ignored', 'Режим XHTTP не поддерживается формой и был проигнорирован');
-+        if (tp.extra && tp.extra !== '{}' && tp.extra !== 'null')
-+            warn(warnings, 'XHTTP extra is not supported by the form and was ignored', 'Параметр XHTTP extra не поддерживается формой и был проигнорирован');
++        applyXhttpExtra(fields, tp.extra, warnings);
 +        if (tp.xmux && tp.xmux !== '{}' && tp.xmux !== 'null')
 +            warn(warnings, 'XHTTP xmux is not supported by the form and was ignored', 'Параметр XHTTP xmux не поддерживается формой и был проигнорирован');
 +        return;
